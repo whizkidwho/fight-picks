@@ -60,3 +60,7 @@ revoke execute on function public.fight_lock_at(uuid) from public, anon;
 grant execute on function public.fight_lock_at(uuid) to authenticated;
 revoke execute on function public.fight_open(uuid) from public, anon;
 grant execute on function public.fight_open(uuid) to authenticated;
+
+-- Standings start date: the Standings tab counts only cards on or after this date
+-- (older cards stay viewable under "All time"). Admin can change it in Settings.
+alter table public.settings add column if not exists standings_since date;

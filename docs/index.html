@@ -203,7 +203,17 @@ const isBanker=pid=>!!pid&&pid===banker();
 const buyinOk=r=>!!r.paid||isBanker(r.pid);
 function venmoUrl(user,amount,note){return 'https://venmo.com/'+encodeURIComponent(String(user||'').replace(/^@/,''))+'?txn=pay&amount='+(+amount).toFixed(2)+'&note='+encodeURIComponent(note)+'&audience=private';}
 const sortedCards=()=>Object.values(S.cards).sort((a,b)=>String(b.card_date).localeCompare(String(a.card_date))||String(b.created_at).localeCompare(String(a.created_at)));
-function isLocked(c,f){if(c.status==='final'||c.legacy||f.locked||f.winner)return true;const t=f.starts_at||c.lock_at;return !!(t&&Date.now()>=Date.parse(t));}
+/* Staggered locks (must match fight_lock_at in supabase/5_staggered_locks.sql). Fights sharing a base time
+   (their ESPN segment start, or the card lock time) lock lock_gap_min apart, lowest bout on the card first. */
+const staggerOn=()=>('lock_gap_min' in S.settings);
+function lockTime(c,f){
+  const base=f.starts_at||c.lock_at;if(!base)return null;
+  const g=staggerOn()?(+S.settings.lock_gap_min||0):0;if(!g)return base;
+  const bt=Date.parse(base);
+  const k=c.fights.filter(o=>{const ob=o.starts_at||c.lock_at;return ob&&Date.parse(ob)===bt&&(o.position>f.position||(o.position===f.position&&String(o.id)>String(f.id)));}).length;
+  return new Date(bt+k*g*60000).toISOString();
+}
+function isLocked(c,f){if(c.status==='final'||c.legacy||f.locked||f.winner)return true;if(f.open_override)return false;const t=lockTime(c,f);return !!(t&&Date.now()>=Date.parse(t));}
 function isDone(c){return !!(c.legacy||c.status==='final'||(c.fights.length&&c.fights.every(f=>f.winner)));}
 function cardRows(c){
   return (S.scores[c.id]||[]).filter(r=>r.in_pot!==false).map(r=>({pid:r.player_id,w:r.wins,l:r.losses,b:+r.bonus||0,paid:!!r.paid,sent:!!r.sent,payout_sent:!!r.payout_sent,pts:r.wins-0.5*r.losses+(+r.bonus||0)}))
@@ -301,7 +311,7 @@ function renderCardTab(){
   h+=renderBoard(c,rows,done?win:lead,anyRes);
   if(c.legacy)h+='<div class="note">Imported from the spreadsheet — card totals only.</div>';
   else h+=renderFights(c);
-  h+='<div class="rules">Scoring: right pick +1 · wrong pick −0.5 · no pick 0 · draw/no contest 0 · plus any bonus (★ bonus pick: right method on your one bonus fight). Highest total takes the pot; a tie splits it. Each fight locks at its start time, and everyone’s picks show once it locks.</div>';
+  h+='<div class="rules">Scoring: right pick +1 · wrong pick −0.5 · no pick 0 · draw/no contest 0 · plus any bonus (★ bonus pick: right method on your one bonus fight). Highest total takes the pot; a tie splits it. Each fight locks on its own as the night goes on — you can join late and still pick any fight that hasn’t locked. Everyone’s picks show once a fight locks.</div>';
   return h;
 }
 
@@ -346,13 +356,13 @@ function renderFights(c){
   const inPot=new Set((S.scores[c.id]||[]).filter(r=>r.in_pot!==false).map(r=>r.player_id));
   return c.fights.map((f,i)=>{
     const myB=S.bonus.find(b=>b.player_id===S.me);
-    const lk=isLocked(c,f),mp=S.picks.find(p=>p.fight_id===f.id&&p.player_id===S.me),my=mp?mp.side:null,t=f.starts_at||c.lock_at;
+    const lk=isLocked(c,f),mp=S.picks.find(p=>p.fight_id===f.id&&p.player_id===S.me),my=mp?mp.side:null,t=lockTime(c,f);
     const lab=i===0?'Main event':i===1?'Co-main':'';
     const side=s=>{const cls=['side'];if(my===s)cls.push('picked');if(f.winner===s)cls.push('won');if(f.winner&&f.winner!==s&&f.winner!=='nc')cls.push('lost');
       const flag=f[s+'_flag'],ctry=f[s+'_country'],rec=f[s+'_record'];
       const meta=(flag&&/^https:\/\//.test(flag)?'<img src="'+esc(flag)+'" alt="'+esc(ctry||'')+'" title="'+esc(ctry||'')+'" loading="lazy" onerror="this.remove()">':'')+(rec?'<span>'+esc(rec)+'</span>':'');
       return '<button class="'+cls.join(' ')+'" data-act="pick" data-f="'+esc(f.id)+'" data-s="'+s+'"'+(lk||!S.me?' disabled':'')+'>'+(f.winner===s?'<span class="ck">✓</span>':'')+'<span class="fn"><span>'+esc(s==='a'?f.fighter_a:f.fighter_b)+'</span>'+(meta?'<span class="fx">'+meta+'</span>':'')+'</span></button>';};
-    let st='';if(f.winner==='nc')st='Draw / NC';else if(f.winner)st='Final'+(f.method?' · '+MSHORT[f.method]:'');else if(lk)st='🔒 Locked';else if(t)st='Locks '+esc(fmtTime(t));
+    let st='';if(f.winner==='nc')st='Draw / NC';else if(f.winner)st='Final'+(f.method?' · '+MSHORT[f.method]:'');else if(lk)st='🔒 Locked';else if(f.open_override)st='Reopened';else if(t)st='Locks '+esc(fmtTime(t));
     let d='';if(my&&f.winner){const p=f.winner==='nc'?0:(my===f.winner?1:-0.5);d='<span class="delta '+(p>0?'pos':p<0?'neg':'')+'">'+(p>0?'+1':p<0?'−0.5':'0')+'</span>';}
     let who='';
     if(lk){const fp=S.picks.filter(p=>p.fight_id===f.id&&inPot.has(p.player_id));const A=fp.filter(p=>p.side==='a').map(p=>pname(p.player_id)),B=fp.filter(p=>p.side==='b').map(p=>pname(p.player_id));
@@ -363,7 +373,7 @@ function renderFights(c){
     if(cr){adm='<div class="adm">'+[['a',short(f.fighter_a)+' won'],['b',short(f.fighter_b)+' won'],['nc','Draw/NC']].map(([w,l])=>'<button class="mini'+(f.winner===w?' on':'')+'" data-act="result" data-f="'+esc(f.id)+'" data-w="'+w+'">'+esc(l)+'</button>').join('');
       if(f.winner)adm+='<button class="mini" data-act="result" data-f="'+esc(f.id)+'" data-w="">Clear</button>';
       if(bonusOn()&&(f.winner==='a'||f.winner==='b'))adm+=['ko','sub','dec'].map(m=>'<button class="mini m'+(f.method===m?' on':'')+'" data-act="method" data-f="'+esc(f.id)+'" data-m="'+m+'">'+MSHORT[m]+'</button>').join('');
-      else if(S.isAdmin)adm+='<button class="mini'+(f.locked?' on':'')+'" data-act="lock" data-f="'+esc(f.id)+'">'+(f.locked?'Unlock':'Lock now')+'</button>';
+      else if(S.isAdmin&&!f.winner)adm+='<button class="mini'+(lk?' on':'')+'" data-act="lock" data-f="'+esc(f.id)+'">'+(lk?(staggerOn()?'Reopen':'Unlock'):'Lock now')+'</button>';
       adm+='</div>';}
     return '<div class="fight"><div class="fm"><span><span class="lab">'+lab+'</span>'+(f.weight_class?'<span class="wc">'+(lab?' · ':'')+esc(f.weight_class)+'</span>':'')+(myB&&myB.fight_id===f.id?'<span class="btag">★ '+MSHORT[myB.method]+'</span>':'')+'</span><span>'+st+d+'</span></div><div class="sides">'+side('a')+'<div class="vs">VS</div>'+side('b')+'</div>'+who+adm+'</div>';
   }).join('');
@@ -456,7 +466,7 @@ function renderAdmin(){
   if(!pend.length)h+='<div class="sm">None right now. Send people the site link — they create a login and show up here.</div>';
   pend.forEach(r=>{h+='<div style="padding:8px 0;border-top:1px solid var(--line)"><b>'+esc(r.name)+'</b> <span class="sm">'+esc(r.email||'')+'</span><div class="pl" style="border:0"><select data-role="linkto" data-u="'+esc(r.id)+'"><option value="new">Add as new player “'+esc(r.name)+'”</option>'+free.map(p=>'<option value="'+esc(p.id)+'"'+(p.name.toLowerCase()===String(r.name).toLowerCase()?' selected':'')+'>Link to '+esc(p.name)+'</option>').join('')+'</select><button class="mini on" data-act="approve" data-u="'+esc(r.id)+'">Approve</button><button class="mini" data-act="decline" data-u="'+esc(r.id)+'">Decline</button></div></div>';});
   h+='</section>';
-  h+='<section class="box"><div class="bt">Settings</div><label class="chk"><input type="checkbox" data-chg="anyone"'+(S.settings.anyone_results?' checked':'')+'> Let any player enter fight results</label>'+(bonusOn()?'<div class="row" style="margin-top:12px"><div><label>★ Bonus pick points</label><input type="number" min="0" step="0.5" data-chg="mbonus" value="'+esc(S.settings.method_bonus)+'"></div></div><label class="chk" style="margin-top:8px"><input type="checkbox" data-chg="mneeds"'+(S.settings.method_needs_winner!==false?' checked':'')+'> Bonus also needs the right winner</label>':'')+(potOn()?'<form data-form="bankervenmo" style="margin-top:12px"><label>Your Venmo (you hold the pot)</label><div class="row"><input name="v" placeholder="@username" value="'+esc(bankerVenmo()?'@'+bankerVenmo():'')+'" autocapitalize="off" autocorrect="off" spellcheck="false"><button class="btn">Save</button></div></form>':'')+'</section>';
+  h+='<section class="box"><div class="bt">Settings</div><label class="chk"><input type="checkbox" data-chg="anyone"'+(S.settings.anyone_results?' checked':'')+'> Let any player enter fight results</label>'+(staggerOn()?'<div class="row" style="margin-top:12px"><div><label>Minutes between fight locks</label><input type="number" min="0" max="240" step="5" data-chg="lockgap" value="'+esc(S.settings.lock_gap_min)+'"></div></div><div class="sm" style="margin-top:6px">Each segment’s first fight locks at the segment start (from ESPN or the card lock time); each fight after it locks this many minutes later. 0 = lock the whole segment at once.</div>':'')+(bonusOn()?'<div class="row" style="margin-top:12px"><div><label>★ Bonus pick points</label><input type="number" min="0" step="0.5" data-chg="mbonus" value="'+esc(S.settings.method_bonus)+'"></div></div><label class="chk" style="margin-top:8px"><input type="checkbox" data-chg="mneeds"'+(S.settings.method_needs_winner!==false?' checked':'')+'> Bonus also needs the right winner</label>':'')+(potOn()?'<form data-form="bankervenmo" style="margin-top:12px"><label>Your Venmo (you hold the pot)</label><div class="row"><input name="v" placeholder="@username" value="'+esc(bankerVenmo()?'@'+bankerVenmo():'')+'" autocapitalize="off" autocorrect="off" spellcheck="false"><button class="btn">Save</button></div></form>':'')+'</section>';
   if('auto_import' in S.settings){
     const sy=S.sync||{};const when=sy.processed_at?new Date(sy.processed_at).toLocaleString([],{weekday:'short',hour:'numeric',minute:'2-digit'}):'never';
     h+='<section class="box"><div class="bt">Auto-import from ESPN</div><label class="chk"><input type="checkbox" data-chg="autoimp"'+(S.settings.auto_import?' checked':'')+'> Add new UFC cards and results automatically</label>'+
@@ -535,7 +545,9 @@ document.addEventListener('click',async ev=>{
     case 'result':return act(async()=>{await run(sb.rpc('set_result',{p_fight:t.dataset.f,p_winner:t.dataset.w||null}));
       const f=c.fights.find(x=>x.id===t.dataset.f);if(f)f.winner=t.dataset.w||null;
       if(t.dataset.w&&isDone(c)){await loadAll();const w=winners(cardRows(S.cards[c.id]));if(w.length)toast('Card complete — '+w.map(pname).join(' & ')+(w.length>1?' split the pot!':' takes the pot!'));}});
-    case 'lock':{const f=c.fights.find(x=>x.id===t.dataset.f);return act(()=>run(sb.from('fights').update({locked:!f.locked}).eq('id',f.id)));}
+    case 'lock':{const f=c.fights.find(x=>x.id===t.dataset.f);if(!f)return;
+      const upd=staggerOn()?(isLocked(c,f)?{locked:false,open_override:true}:{locked:true,open_override:false}):{locked:!f.locked};
+      return act(()=>run(sb.from('fights').update(upd).eq('id',f.id)));}
     case 'sent':{const e=myEntry(c);return act(()=>run(sb.rpc('claim_sent',{p_card:c.id,p_sent:!(e&&e.sent)})));}
     case 'bonusm':{const fid=S.bonusSelResolved,m=t.dataset.m;if(!fid||!S.me)return;
       const f=c.fights.find(x=>x.id===fid);if(!f||isLocked(c,f))return toast('That fight is locked.');
@@ -584,6 +596,7 @@ document.addEventListener('change',async ev=>{
   if(k==='autoimp')return act(()=>run(S.sb.from('settings').update({auto_import:t.checked}).eq('id',1)));
   if(k==='defbuy'){const v=Math.max(0,+t.value||0);return act(()=>run(S.sb.from('settings').update({default_buy_in:v}).eq('id',1)));}
   if(k==='autosync'){const c=S.cards[S.adminCard];return act(()=>run(S.sb.from('cards').update({auto_sync:t.checked}).eq('id',c.id)));}
+  if(k==='lockgap'){const v=Math.min(240,Math.max(0,Math.round(+t.value||0)));return act(()=>run(S.sb.from('settings').update({lock_gap_min:v}).eq('id',1)));}
   if(k==='anyone')return act(()=>run(S.sb.from('settings').update({anyone_results:t.checked}).eq('id',1)));
   if(k==='pname'){const p=S.players[t.dataset.p],v=t.value.trim();if(!p||!v||v===p.name)return;return act(()=>run(S.sb.from('players').update({name:v}).eq('id',p.id)));}
 });
